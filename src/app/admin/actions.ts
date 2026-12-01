@@ -13,7 +13,8 @@ import { savePdf } from "@/lib/storage";
 
 export type FormState = { error?: string } | undefined;
 
-const MAX_BYTES = 4 * 1024 * 1024;
+// Vercel rejects request bodies over ~4.5 MB, so 4.4 MB is the most the upload can allow
+const MAX_BYTES = 4_400_000;
 // matches the storage bucket limit; stamping makes a PDF bigger than the upload
 const MAX_STORED_BYTES = 5 * 1024 * 1024;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -43,7 +44,7 @@ export async function createDocument(_: FormState, form: FormData): Promise<Form
   const file = form.get("file");
   if (!qrOnly) {
     if (!(file instanceof File) || file.size === 0) return { error: "Choose a PDF file." };
-    if (file.size > MAX_BYTES) return { error: "PDF must be 4 MB or smaller." };
+    if (file.size > MAX_BYTES) return { error: "PDF must be 4.4 MB or smaller." };
   }
 
   const companyName = str(form, "companyName");

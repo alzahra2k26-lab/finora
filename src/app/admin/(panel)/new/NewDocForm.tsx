@@ -8,7 +8,7 @@ import { Spinner } from "@/components/ui/Spinner";
 import { cn } from "@/lib/cn";
 import { createDocument } from "../../actions";
 
-const MAX_BYTES = 4 * 1024 * 1024;
+const MAX_BYTES = 4_400_000; // Vercel rejects request bodies over ~4.5 MB
 type Pages = "all" | "first" | "last";
 type Mode = "pdf" | "qr";
 type Errors = Partial<Record<"file" | "companyName" | "issuedOn", string>>;
@@ -90,14 +90,14 @@ export function NewDocForm({ docTypes, today }: { docTypes: string[]; today: str
 
       {/* A — Upload */}
       {pdf && (
-      <Section n="A" title="Upload document" description="The final PDF, maximum 4 MB.">
+      <Section n="A" title="Upload document" description="The final PDF, maximum 4.4 MB.">
         <div data-field="file">
           <PdfDropzone
             size="lg"
             file={file}
             invalid={Boolean(errors.file)}
             maxBytes={MAX_BYTES}
-            hint="PDF only · up to 4 MB. Password-protected files cannot be stamped."
+            hint="PDF only · up to 4.4 MB. Password-protected files cannot be stamped."
             onFile={(f) => {
               setFile(f);
               setErrors((e) => ({ ...e, file: undefined }));
