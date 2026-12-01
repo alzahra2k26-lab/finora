@@ -14,6 +14,8 @@ import { savePdf } from "@/lib/storage";
 export type FormState = { error?: string } | undefined;
 
 const MAX_BYTES = 4 * 1024 * 1024;
+// matches the storage bucket limit; stamping makes a PDF bigger than the upload
+const MAX_STORED_BYTES = 5 * 1024 * 1024;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const str = (f: FormData, k: string, max = 200) => String(f.get(k) ?? "").trim().slice(0, max);
@@ -85,28 +87,42 @@ export async function createDocument(_: FormState, form: FormData): Promise<Form
     } catch {
       return { error: "Could not read this PDF. It may be password-protected or damaged." };
     }
+    if (stamped.length > MAX_STORED_BYTES) {
+      const mb = (stamped.length / (1024 * 1024)).toFixed(2);
+      return { error: `After stamping, this PDF is ${mb} MB, over the 5 MB storage limit. Compress it and upload again.` };
+    }
     sha256 = sha256Hex(stamped);
     originalSha256 = sha256Hex(original);
-    fileRef = await savePdf(id, stamped);
+    try {
+      fileRef = await savePdf(id, stamped);
+    } catch (e) {
+      console.error("createDocument: saving the PDF failed", e);
+      return { error: "Could not save the stamped PDF. Nothing was issued. Please try again." };
+    }
     fileName = upload.name.slice(0, 200);
   }
 
-  await insertDoc({
-    id,
-    companyName,
-    registrationNo: str(form, "registrationNo", 80) || null,
-    docType,
-    auditDate,
-    fyEnd,
-    issuedOn,
-    sha256,
-    originalSha256,
-    status: "valid",
-    revokedReason: null,
-    fileRef,
-    fileName,
-    createdAt: Date.now(),
-  });
+  try {
+    await insertDoc({
+      id,
+      companyName,
+      registrationNo: str(form, "registrationNo", 80) || null,
+      docType,
+      auditDate,
+      fyEnd,
+      issuedOn,
+      sha256,
+      originalSha256,
+      status: "valid",
+      revokedReason: null,
+      fileRef,
+      fileName,
+      createdAt: Date.now(),
+    });
+  } catch (e) {
+    console.error("createDocument: saving the record failed", e);
+    return { error: "Could not record the document. Nothing was issued. Please try again." };
+  }
 
   revalidatePath("/admin");
   redirect(`/admin/doc/${id}?created=1`);

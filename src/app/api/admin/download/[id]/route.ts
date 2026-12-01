@@ -13,7 +13,8 @@ export async function GET(_: Request, { params }: { params: Promise<{ id: string
 
   const bytes = await readPdf(d.fileRef);
   const base = (d.fileName || "document.pdf").replace(/\.pdf$/i, "").replace(/[^\w.-]+/g, "_").slice(0, 80);
-  return new Response(Buffer.from(bytes), {
+  // streamed: Vercel caps non-streamed function responses at 4.5 MB, stored PDFs can be up to 5 MB
+  return new Response(new Blob([Buffer.from(bytes)]).stream(), {
     headers: {
       "Content-Type": "application/pdf",
       "Content-Disposition": `attachment; filename="${base}-verified.pdf"`,
