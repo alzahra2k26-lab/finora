@@ -6,14 +6,18 @@ import { Field, describedBy } from "@/components/ui/Field";
 import { PdfDropzone } from "@/components/ui/PdfDropzone";
 import { Spinner } from "@/components/ui/Spinner";
 import { cn } from "@/lib/cn";
-import { createDocument } from "../../actions";
+import { createDocument, prepareUpload } from "../../actions";
 
-const MAX_BYTES = 4_400_000; // Vercel rejects request bodies over ~4.5 MB
+// Through the server Vercel rejects request bodies over ~4.5 MB; straight to R2 the server limit is 25 MB
+const MAX_SERVER_BYTES = 4_400_000;
+const MAX_DIRECT_BYTES = 25_000_000;
 type Pages = "all" | "first" | "last";
 type Mode = "pdf" | "qr";
 type Errors = Partial<Record<"file" | "companyName" | "issuedOn", string>>;
 
-export function NewDocForm({ docTypes, today }: { docTypes: string[]; today: string }) {
+export function NewDocForm({ docTypes, today, direct }: { docTypes: string[]; today: string; direct: boolean }) {
+  const MAX_BYTES = direct ? MAX_DIRECT_BYTES : MAX_SERVER_BYTES;
+  const maxLabel = direct ? "25 MB" : "4.4 MB";
   const [state, action, pending] = useActionState(createDocument, undefined);
   const [file, setFile] = useState<File | null>(null);
   const [pages, setPages] = useState<Pages>("all");
@@ -21,6 +25,8 @@ export function NewDocForm({ docTypes, today }: { docTypes: string[]; today: str
   const [issuedOn, setIssuedOn] = useState(today);
   const issuedTouched = useRef(false);
   const [errors, setErrors] = useState<Errors>({});
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const formRef = useRef<HTMLFormElement>(null);
 
   // default "Issued on" to the user's local date rather than the server's UTC date
@@ -31,7 +37,7 @@ export function NewDocForm({ docTypes, today }: { docTypes: string[]; today: str
     }
   }, []);
 
-  function onSubmit(e: React.FormEvent<HTMLFormElement>) {
+  async function onSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const data = new FormData(e.currentTarget);
     const next: Errors = {};
@@ -48,9 +54,32 @@ export function NewDocForm({ docTypes, today }: { docTypes: string[]; today: str
       return;
     }
     data.set("mode", mode);
-    if (mode === "pdf") data.set("file", file!);
-    else data.delete("file");
+    setUploadError(null);
+    if (mode !== "pdf") data.delete("file");
+    else if (!direct) data.set("file", file!);
+    else {
+      // send the PDF straight to R2 so it never goes through the server's request size limit
+      setUploading(true);
+      try {
+        const target = await prepareUpload();
+        if (target.direct) {
+          const res = await fetch(target.url, { method: "PUT", headers: { "Content-Type": "application/pdf" }, body: file! });
+          if (!res.ok) throw new Error(`upload ${res.status}`);
+          data.delete("file");
+          data.set("uploadKey", target.key);
+          data.set("fileName", file!.name);
+        } else {
+          if (file!.size > MAX_SERVER_BYTES) throw new Error("size");
+          data.set("file", file!);
+        }
+      } catch {
+        setUploading(false);
+        setUploadError("Could not upload the PDF. Check your connection and try again.");
+        return;
+      }
+    }
     startTransition(() => action(data));
+    setUploading(false);
   }
 
   const pdf = mode === "pdf";
@@ -90,14 +119,14 @@ export function NewDocForm({ docTypes, today }: { docTypes: string[]; today: str
 
       {/* A — Upload */}
       {pdf && (
-      <Section n="A" title="Upload document" description="The final PDF, maximum 4.4 MB.">
+      <Section n="A" title="Upload document" description={`The final PDF, maximum ${maxLabel}.`}>
         <div data-field="file">
           <PdfDropzone
             size="lg"
             file={file}
             invalid={Boolean(errors.file)}
             maxBytes={MAX_BYTES}
-            hint="PDF only · up to 4.4 MB. Password-protected files cannot be stamped."
+            hint={`PDF only · up to ${maxLabel}. Password-protected files cannot be stamped.`}
             onFile={(f) => {
               setFile(f);
               setErrors((e) => ({ ...e, file: undefined }));
@@ -212,17 +241,17 @@ export function NewDocForm({ docTypes, today }: { docTypes: string[]; today: str
       {/* F — Submit */}
       <div className="card card-pad">
         <div aria-live="polite">
-          {state?.error && (
+          {(uploadError || state?.error) && (
             <p role="alert" className="mb-4 flex items-start gap-2 rounded-lg border border-bad/20 bg-bad-tint p-3 text-sm text-bad">
               <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-              {state.error}
+              {uploadError ?? state?.error}
             </p>
           )}
         </div>
-        <button className="btn btn-brand btn-lg w-full" disabled={pending}>
-          {pending && <Spinner />}
-          {pending ? (pdf ? "Stamping and recording…" : "Creating QR code…") : pdf ? "Stamp & Issue Document" : "Generate QR Code & Issue"}
-          {!pending && <ArrowRight />}
+        <button className="btn btn-brand btn-lg w-full" disabled={pending || uploading}>
+          {(pending || uploading) && <Spinner />}
+          {uploading ? "Uploading PDF…" : pending ? (pdf ? "Stamping and recording…" : "Creating QR code…") : pdf ? "Stamp & Issue Document" : "Generate QR Code & Issue"}
+          {!pending && !uploading && <ArrowRight />}
         </button>
         <p className="mt-3 text-center t-caption">
           {pdf

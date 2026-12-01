@@ -9,14 +9,14 @@ import { insertDoc, updateStatus } from "@/lib/documents";
 import { fmtDate, UUID_RE } from "@/lib/format";
 import { publicUrlProblem, qrOnlyPlaceholderHash, QR_ONLY_REF, verifyLinkFor } from "@/lib/qr";
 import { sha256Hex, stampPdf, type StampPages } from "@/lib/stamp";
-import { savePdf } from "@/lib/storage";
+import { deleteUpload, directUploadEnabled, maxStoredBytes, presignUpload, readUpload, savePdf, UPLOAD_KEY_RE } from "@/lib/storage";
 
 export type FormState = { error?: string } | undefined;
 
-// Vercel rejects request bodies over ~4.5 MB, so 4.4 MB is the most the upload can allow
+// Upload through the server (no R2): Vercel rejects request bodies over ~4.5 MB, so 4.4 MB is the most it can allow
 const MAX_BYTES = 4_400_000;
-// matches the storage bucket limit; stamping makes a PDF bigger than the upload
-const MAX_STORED_BYTES = 5 * 1024 * 1024;
+// Upload straight to R2: never passes through Vercel, so it is limited only by memory and time while stamping
+const MAX_DIRECT_BYTES = 25_000_000;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const str = (f: FormData, k: string, max = 200) => String(f.get(k) ?? "").trim().slice(0, max);
@@ -35,16 +35,33 @@ export async function logout() {
   redirect("/admin/login");
 }
 
+export type UploadTarget = { direct: false } | { direct: true; url: string; key: string };
+
+/** Gives the form a short-lived URL to upload the PDF straight to R2, or says to send it with the form instead. */
+export async function prepareUpload(): Promise<UploadTarget> {
+  await requireAdmin();
+  if (!directUploadEnabled()) return { direct: false };
+  const key = `uploads/${randomUUID()}.pdf`;
+  const url = await presignUpload(key);
+  return url ? { direct: true, url, key } : { direct: false };
+}
+
 export async function createDocument(_: FormState, form: FormData): Promise<FormState> {
   await requireAdmin();
 
   // "qr" = no PDF upload: record the details and give the admin a QR code to place on the document manually
   const qrOnly = str(form, "mode") === "qr";
 
+  // either the PDF came with the form (file) or the browser already put it in R2 (uploadKey)
   const file = form.get("file");
+  const uploadKey = str(form, "uploadKey", 100);
   if (!qrOnly) {
-    if (!(file instanceof File) || file.size === 0) return { error: "Choose a PDF file." };
-    if (file.size > MAX_BYTES) return { error: "PDF must be 4.4 MB or smaller." };
+    if (uploadKey) {
+      if (!UPLOAD_KEY_RE.test(uploadKey)) return { error: "Upload again." };
+    } else {
+      if (!(file instanceof File) || file.size === 0) return { error: "Choose a PDF file." };
+      if (file.size > MAX_BYTES) return { error: "PDF must be 4.4 MB or smaller." };
+    }
   }
 
   const companyName = str(form, "companyName");
@@ -71,8 +88,24 @@ export async function createDocument(_: FormState, form: FormData): Promise<Form
     sha256 = qrOnlyPlaceholderHash(id);
     fileRef = QR_ONLY_REF;
   } else {
-    const upload = file as File;
-    const original = new Uint8Array(await upload.arrayBuffer());
+    let original: Uint8Array;
+    if (uploadKey) {
+      try {
+        original = await readUpload(uploadKey, MAX_DIRECT_BYTES);
+      } catch (e) {
+        const m = e instanceof Error ? e.message : "";
+        if (m === "TOO_LARGE") return { error: "PDF must be 25 MB or smaller." };
+        if (m.startsWith("The uploaded file")) return { error: m };
+        console.error("createDocument: reading the uploaded PDF failed", e);
+        return { error: "Could not read the uploaded file. Please upload it again." };
+      }
+      await deleteUpload(uploadKey); // the original is in memory now; the temporary copy is no longer needed
+      fileName = str(form, "fileName") || null;
+    } else {
+      const upload = file as File;
+      original = new Uint8Array(await upload.arrayBuffer());
+      fileName = upload.name.slice(0, 200);
+    }
     if (new TextDecoder().decode(original.slice(0, 5)) !== "%PDF-") return { error: "That file is not a PDF." };
 
     let stamped: Uint8Array;
@@ -88,7 +121,7 @@ export async function createDocument(_: FormState, form: FormData): Promise<Form
     } catch {
       return { error: "Could not read this PDF. It may be password-protected or damaged." };
     }
-    if (stamped.length > MAX_STORED_BYTES) {
+    if (stamped.length > maxStoredBytes()) {
       const mb = (stamped.length / (1024 * 1024)).toFixed(2);
       return { error: `After stamping, this PDF is ${mb} MB, over the 5 MB storage limit. Compress it and upload again.` };
     }
@@ -100,7 +133,6 @@ export async function createDocument(_: FormState, form: FormData): Promise<Form
       console.error("createDocument: saving the PDF failed", e);
       return { error: "Could not save the stamped PDF. Nothing was issued. Please try again." };
     }
-    fileName = upload.name.slice(0, 200);
   }
 
   try {

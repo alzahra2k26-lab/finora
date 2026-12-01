@@ -3,12 +3,15 @@ import path from "node:path";
 import { AwsClient } from "aws4fetch";
 
 /*
- * Where issued PDFs are stored, picked by environment variables (first match wins):
- *   1. Supabase Storage (private bucket)  SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY + SUPABASE_BUCKET
- *   2. Cloudflare R2 (private bucket)     R2_ACCOUNT_ID + R2_ACCESS_KEY_ID + R2_SECRET_ACCESS_KEY + R2_BUCKET
+ * Where NEW issued PDFs are stored, picked by environment variables (first match wins):
+ *   1. Cloudflare R2 (private bucket)     R2_ACCOUNT_ID + R2_ACCESS_KEY_ID + R2_SECRET_ACCESS_KEY + R2_BUCKET
+ *   2. Supabase Storage (private bucket)  SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY + SUPABASE_BUCKET
  *   3. Local disk ./data/files            (development)
- * file_ref in the database is "supabase:<key>", "r2:<key>" or "local:<file>", so old records keep working
- * after switching provider.
+ * file_ref in the database is "supabase:<key>", "r2:<key>" or "local:<file>". Reading follows the prefix, so
+ * keep the Supabase variables set after switching to R2: older documents are still read from Supabase.
+ *
+ * With R2 the browser uploads the original PDF straight to the bucket (presigned URL), so it never passes
+ * through Vercel and its ~4.5 MB request limit. The bucket needs a CORS rule allowing PUT from the site.
  */
 
 const localDir = () => path.join(process.cwd(), "data", "files");
@@ -34,19 +37,48 @@ function r2() {
   };
 }
 
+/** True when the browser can upload the PDF straight to R2. */
+export const directUploadEnabled = () => r2() !== null;
+
+/** Largest stored PDF: Supabase's bucket caps files at 5 MB, R2 has no practical cap for our use. */
+export const maxStoredBytes = () => (r2() ? Number.POSITIVE_INFINITY : 5 * 1024 * 1024);
+
+/** Temporary uploads live under uploads/<uuid>.pdf; anything else is rejected. */
+export const UPLOAD_KEY_RE = /^uploads\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.pdf$/;
+
+/** A short-lived URL the browser can PUT the PDF to. Returns null when R2 is not configured. */
+export async function presignUpload(key: string): Promise<string | null> {
+  const store = r2();
+  if (!store || !UPLOAD_KEY_RE.test(key)) return null;
+  const target = new URL(store.url(key));
+  target.searchParams.set("X-Amz-Expires", "900"); // valid for 15 minutes
+  const signed = await store.client.sign(new Request(target, { method: "PUT" }), { aws: { signQuery: true } });
+  return signed.url;
+}
+
+/** Reads a temporary upload. Throws a message safe to show if it is missing or larger than maxBytes. */
+export async function readUpload(key: string, maxBytes: number): Promise<Uint8Array> {
+  const store = r2();
+  if (!store || !UPLOAD_KEY_RE.test(key)) throw new Error("Invalid upload");
+  const head = await store.client.fetch(store.url(key), { method: "HEAD", cache: "no-store" });
+  if (head.status === 404) throw new Error("The uploaded file was not found. Upload it again.");
+  if (!head.ok) throw new Error(`R2 check failed: ${head.status}`);
+  const size = Number(head.headers.get("content-length") ?? 0);
+  if (size > maxBytes) throw new Error("TOO_LARGE");
+  const res = await store.client.fetch(store.url(key), { method: "GET", cache: "no-store" });
+  if (!res.ok) throw new Error(`R2 download failed: ${res.status}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+/** Removes a temporary upload. Never throws: a leftover temp file is harmless. */
+export async function deleteUpload(key: string): Promise<void> {
+  const store = r2();
+  if (!store || !UPLOAD_KEY_RE.test(key)) return;
+  await store.client.fetch(store.url(key), { method: "DELETE" }).catch(() => undefined);
+}
+
 export async function savePdf(id: string, bytes: Uint8Array): Promise<string> {
   const key = `documents/${id}.pdf`;
-
-  const sb = supabase();
-  if (sb) {
-    const res = await fetch(sb.objectUrl(key), {
-      method: "POST",
-      headers: { ...sb.headers, "Content-Type": "application/pdf", "x-upsert": "true" },
-      body: Buffer.from(bytes),
-    });
-    if (!res.ok) throw new Error(`Supabase upload failed: ${res.status} ${await res.text().catch(() => "")}`);
-    return `supabase:${key}`;
-  }
 
   const store = r2();
   if (store) {
@@ -57,6 +89,17 @@ export async function savePdf(id: string, bytes: Uint8Array): Promise<string> {
     });
     if (!res.ok) throw new Error(`R2 upload failed: ${res.status}`);
     return `r2:${key}`;
+  }
+
+  const sb = supabase();
+  if (sb) {
+    const res = await fetch(sb.objectUrl(key), {
+      method: "POST",
+      headers: { ...sb.headers, "Content-Type": "application/pdf", "x-upsert": "true" },
+      body: Buffer.from(bytes),
+    });
+    if (!res.ok) throw new Error(`Supabase upload failed: ${res.status} ${await res.text().catch(() => "")}`);
+    return `supabase:${key}`;
   }
 
   await fs.mkdir(localDir(), { recursive: true });
