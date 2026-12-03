@@ -84,7 +84,8 @@ export async function savePdf(id: string, bytes: Uint8Array): Promise<string> {
   if (store) {
     const res = await store.client.fetch(store.url(key), {
       method: "PUT",
-      headers: { "Content-Type": "application/pdf" },
+      // R2 rejects uploads without a Content-Length (411), and some runtimes send the body chunked unless it is explicit
+      headers: { "Content-Type": "application/pdf", "Content-Length": String(bytes.byteLength) },
       body: Buffer.from(bytes),
     });
     if (!res.ok) {
