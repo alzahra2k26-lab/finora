@@ -131,7 +131,9 @@ export async function createDocument(_: FormState, form: FormData): Promise<Form
       fileRef = await savePdf(id, stamped);
     } catch (e) {
       console.error("createDocument: saving the PDF failed", e);
-      return { error: "Could not save the stamped PDF. Nothing was issued. Please try again." };
+      // short, secret-free reason (for example "R2 upload failed: 403 AccessDenied") so a storage problem can be diagnosed
+      const reason = e instanceof Error ? e.message.replace(/s+/g, " ").slice(0, 120) : "";
+      return { error: `Could not save the stamped PDF${reason ? ` (${reason})` : ""}. Nothing was issued. Please try again.` };
     }
   }
 
