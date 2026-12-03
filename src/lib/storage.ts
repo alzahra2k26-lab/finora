@@ -89,7 +89,7 @@ export async function savePdf(id: string, bytes: Uint8Array): Promise<string> {
     });
     if (!res.ok) {
       // S3-style error bodies carry a short <Code> such as AccessDenied or NoSuchBucket; it holds no secrets
-      const code = /<Code>([^<]{1,60})</Code>/.exec(await res.text().catch(() => ""))?.[1];
+      const code = /<Code>([^<]{1,60})<\/Code>/.exec(await res.text().catch(() => ""))?.[1];
       throw new Error(`R2 upload failed: ${res.status}${code ? ` ${code}` : ""}`);
     }
     return `r2:${key}`;
